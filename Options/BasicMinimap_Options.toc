@@ -1,28 +1,26 @@
-## Interface: 120100, 120005, 120007
+## Interface: 30300
 ## Title: BasicMinimap_Options
-## Author: Funkeh
-## Notes: BasicMinimap Configuration Options.
-## Notes-esES: Opciones de configuración de BasicMinimap.
-## Notes-esMX: Opciones de configuración de BasicMinimap.
-## Notes-zhCN: BasicMinimap 配置选项。
-## Notes-zhTW: BasicMinimap 配置選項。
-## Notes-deDE: BasicMinimap Einstellungen.
-## Notes-frFR: Options de configuration de BasicMinimap.
-## Notes-itIT: BasicMinimap Configuration Options.
-## Notes-koKR: BasicMinimap|1을;를; 설정하는 옵션입니다.
-## Notes-ptBR: BasicMinimap Opções de Configuração.
-## Notes-ruRU: BasicMinimap параметры настроек.
+## Notes: BasicMinimap Configuration Options. (3.3.5a port)
+## Author: Funkeh, 3.3.5a port
 ## Version: @project-version@
 ## LoadOnDemand: 1
 ## Dependencies: BasicMinimap
 
-## X-Category: Combat
-## X-Website: https://github.com/funkydude/BasicMinimap
-## X-License: All Rights Reserved: You are free to fork and modify on GitHub, please ask us about anything else.
-## X-Curse-Project-ID: 13506
-## X-WoWI-ID: 9101
-## X-Wago-ID: 5bGoroK0
+Libs\AceGUI-3.0\AceGUI-3.0.xml
+Libs\AceConfigRegistry-3.0\AceConfigRegistry-3.0.xml
+Libs\AceConfigDialog-3.0\AceConfigDialog-3.0.xml
+Libs\LibDDI-1.0\lib.xml
+Libs\AceDBOptions-3.0\AceDBOptions-3.0.xml
 
-embeds.xml
-locales.xml
+Locales\enUS.lua
+Locales\deDE.lua
+Locales\frFR.lua
+Locales\koKR.lua
+Locales\zhCN.lua
+Locales\zhTW.lua
+Locales\esES.lua
+Locales\ruRU.lua
+Locales\ptBR.lua
+Locales\itIT.lua
+
 Options.lua

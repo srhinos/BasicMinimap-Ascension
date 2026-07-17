@@ -1,30 +1,29 @@
 
-local name = ...
+local name, addonTable = ...
+addonTable.gameVersion = 3 -- WotLK 3.3.5a client
 local media = LibStub("LibSharedMedia-3.0")
 local ldbi = LibStub("LibDBIcon-1.0")
 
 local frame = CreateFrame("Frame", name)
+frame.gameVersion = addonTable.gameVersion
 local bmTooltip = CreateFrame("GameTooltip", "BasicMinimapTooltip", UIParent, "GameTooltipTemplate")
 frame:Hide()
 
-local TrackingButton = MinimapCluster.Tracking.Button
-
 local blizzButtonNicknames = {
-	zoomIn = Minimap.ZoomIn,
-	zoomOut = Minimap.ZoomOut,
-	expansionSpecial = ExpansionLandingPageMinimapButton,
-	difficulty = MinimapCluster.InstanceDifficulty,
+	zoomIn = MinimapZoomIn,
+	zoomOut = MinimapZoomOut,
+	difficulty = MiniMapInstanceDifficulty or nil, -- If it exists...
 	calendar = GameTimeFrame,
-	mail = MinimapCluster.IndicatorFrame.MailFrame,
-	craftingOrder = MinimapCluster.IndicatorFrame.CraftingOrderFrame,
-	addonCompartment = AddonCompartmentFrame,
+	mail = MiniMapMailFrame,
+	pvp = MiniMapBattlefieldFrame,
+	lfg = MiniMapLFGFrame,
 }
 frame.blizzButtonNicknames = blizzButtonNicknames
 
 do
 	local function openOpts()
-		local EnableAddOn = C_AddOns.EnableAddOn or EnableAddOn
-		local LoadAddOn = C_AddOns.LoadAddOn or LoadAddOn
+		local EnableAddOn = C_AddOns and C_AddOns.EnableAddOn or EnableAddOn
+		local LoadAddOn = C_AddOns and C_AddOns.LoadAddOn or LoadAddOn
 		EnableAddOn("BasicMinimap_Options") -- Make sure it wasn't left disabled for whatever reason
 		LoadAddOn("BasicMinimap_Options")
 		LibStub("AceConfigDialog-3.0"):Open(name)
@@ -35,46 +34,157 @@ do
 end
 
 local Minimap = Minimap
+frame.SetParent(Minimap, UIParent)
 if frame.GetFrameStrata(Minimap) ~= "LOW" then
-	frame.SetFrameStrata(Minimap, "LOW") -- Blizz Defaults patch 12.0.1 Blizzard_Minimap/Mainline/Minimap.xml
+	frame.SetFrameStrata(Minimap, "LOW")
 end
 if frame.GetFrameLevel(Minimap) ~= 2 then
-	frame.SetFrameLevel(Minimap, 2) -- Blizz Defaults patch 12.0.1 Blizzard_Minimap/Mainline/Minimap.xml
+	frame.SetFrameLevel(Minimap, 2)
 end
-
--- Prevent the damage caused by automagic fuckery when a frame changes parent by locking the strata/level in place
-frame.SetFixedFrameStrata(Minimap, true)
-frame.SetFixedFrameLevel(Minimap, true)
-frame.SetParent(Minimap, UIParent)
 
 local backdropFrame = CreateFrame("Frame")
 backdropFrame:SetParent(Minimap)
--- With the introduction of the HybridMinimap at BACKGROUND level 100, we need to create our backdrop lower
+-- Keep our backdrop below Blizzard's own minimap background layer
 backdropFrame:SetFrameStrata("BACKGROUND")
 backdropFrame:SetFrameLevel(1)
-backdropFrame:SetFixedFrameStrata(true)
-backdropFrame:SetFixedFrameLevel(true)
 backdropFrame:Show()
 local backdrop = backdropFrame:CreateTexture(nil, "BACKGROUND")
 backdrop:SetPoint("CENTER", Minimap, "CENTER")
+-- Always-on opaque black underlay exactly under the map render area. 3.3.5's
+-- engine has no minimap-tile-prefetch API: at large sizes + max zoom-out the
+-- outer visible area's tile chunks haven't streamed in yet and render
+-- transparent. "BORDER" draws above backdrop's "BACKGROUND" layer on this
+-- same sub-LOW-strata frame, so unloaded chunks read as clean black instead
+-- of showing the border color or whatever is behind the frame. Invisible
+-- whenever tiles are loaded.
+local underlay = backdropFrame:CreateTexture(nil, "BORDER")
+underlay:SetPoint("CENTER", Minimap, "CENTER")
 
--- 12.0.1 minimap clicks workaround
-local hijackClicksFrame = CreateFrame("Frame")
-hijackClicksFrame:SetParent(Minimap)
-hijackClicksFrame:SetPoint("CENTER", Minimap, "CENTER")
-hijackClicksFrame:Show()
-hijackClicksFrame:EnableMouse(true)
-hijackClicksFrame:SetPassThroughButtons("LeftButton")
-hijackClicksFrame:SetPropagateMouseMotion(true)
+-- Timer: C_Timer if the client provides it (Ascension), else OnUpdate scheduler
+local After
+do
+	if C_Timer and C_Timer.After then
+		After = C_Timer.After
+	else
+		local timers = {}
+		local timerFrame = CreateFrame("Frame")
+		timerFrame:Hide()
+		timerFrame:SetScript("OnUpdate", function(self)
+			local now = GetTime()
+			for i = #timers, 1, -1 do
+				local t = timers[i]
+				if now >= t[1] then
+					table.remove(timers, i)
+					t[2]()
+				end
+			end
+			if #timers == 0 then
+				self:Hide()
+			end
+		end)
+		After = function(sec, fn)
+			timers[#timers+1] = {GetTime() + sec, fn}
+			timerFrame:Show()
+		end
+	end
+end
 
--- To turn off Blizz auto hiding the zoom buttons, we pretend the mouse is always over it.
--- The alternative is killing the Minimap OnEnter/OnLeave script which could screw over other addons.
--- See MinimapMixin:OnLeave() on line 185 of FrameXML/Minimap.lua
-local fakeMouseOver = function() return true end
-Minimap.ZoomIn.IsMouseOver = fakeMouseOver
-Minimap.ZoomIn:Show()
-Minimap.ZoomOut.IsMouseOver = fakeMouseOver
-Minimap.ZoomOut:Show()
+-- Class colors: never hardcoded, safe for Ascension CoA custom classes
+function frame.GetClassColor(classToken)
+	local c = (CUSTOM_CLASS_COLORS and CUSTOM_CLASS_COLORS[classToken])
+		or (RAID_CLASS_COLORS and RAID_CLASS_COLORS[classToken])
+	return c or { r = 1, g = 1, b = 1 }
+end
+
+-- Shape & border (3.3.5 has no mask-texture API beyond Minimap:SetMaskTexture)
+local SQUARE_MASK = "Interface\\ChatFrame\\ChatFrameBackground"
+local SQUARE_BORDER = "Interface\\BUTTONS\\WHITE8X8"
+local ROUND_TEXTURE = "Interface\\AddOns\\BasicMinimap\\circle"
+function frame:SetBorderColor(r, g, b, a)
+	backdrop:SetVertexColor(r, g, b, a)
+end
+function frame:ApplyShape(shape)
+	if shape == "SQUARE" then
+		Minimap:SetMaskTexture(SQUARE_MASK)
+		backdrop:SetTexture(SQUARE_BORDER)
+		underlay:SetTexture(SQUARE_BORDER)
+		function GetMinimapShape() return "SQUARE" end
+	else
+		Minimap:SetMaskTexture(ROUND_TEXTURE)
+		backdrop:SetTexture(ROUND_TEXTURE)
+		underlay:SetTexture(ROUND_TEXTURE)
+		function GetMinimapShape() return "ROUND" end
+	end
+	self:SetBorderColor(unpack(self.db.profile.colorBorder))
+	-- Always opaque black, regardless of the border's color (custom/classcolor).
+	underlay:SetVertexColor(0, 0, 0, 1)
+end
+function frame:RaiseOverlays()
+	for _, f in next, { self.clock, self.zonetext, self.coordsFrame } do
+		if f then
+			f:SetFrameStrata("LOW")
+			f:SetFrameLevel(100)
+		end
+	end
+end
+
+-- Blizzard minimap-button positioning.
+-- Prefer the bundled LibDBIcon's own SetButtonToPosition, but some clients
+-- (e.g. Project Ascension) freeze an OLD LibDBIcon fork into LibStub at
+-- minor=math.huge, so our vendored v56 never wins the upgrade and that fork
+-- lacks SetButtonToPosition. Fall back to a local, shape-aware copy of the trig
+-- math lifted from Libs/LibDBIcon-1.0/LibDBIcon-1.0.lua (its updatePosition),
+-- honoring the global GetMinimapShape() exactly as the library does.
+local SetButtonToPosition -- (button, position in degrees)
+do
+	local minimapShapes = {
+		["ROUND"] = {true, true, true, true},
+		["SQUARE"] = {false, false, false, false},
+		["CORNER-TOPLEFT"] = {false, false, false, true},
+		["CORNER-TOPRIGHT"] = {false, false, true, false},
+		["CORNER-BOTTOMLEFT"] = {false, true, false, false},
+		["CORNER-BOTTOMRIGHT"] = {true, false, false, false},
+		["SIDE-LEFT"] = {false, true, false, true},
+		["SIDE-RIGHT"] = {true, false, true, false},
+		["SIDE-TOP"] = {false, false, true, true},
+		["SIDE-BOTTOM"] = {true, true, false, false},
+		["TRICORNER-TOPLEFT"] = {false, true, true, true},
+		["TRICORNER-TOPRIGHT"] = {true, false, true, true},
+		["TRICORNER-BOTTOMLEFT"] = {true, true, false, true},
+		["TRICORNER-BOTTOMRIGHT"] = {true, true, true, false},
+	}
+	local rad, cos, sin, sqrt, max, min = math.rad, math.cos, math.sin, math.sqrt, math.max, math.min
+	local function localSetButtonToPosition(button, position)
+		local angle = rad(position or 225)
+		local x, y, q = cos(angle), sin(angle), 1
+		if x < 0 then q = q + 1 end
+		if y > 0 then q = q + 2 end
+		local minimapShape = GetMinimapShape and GetMinimapShape() or "ROUND"
+		local quadTable = minimapShapes[minimapShape] or minimapShapes["ROUND"]
+		local w = (Minimap:GetWidth() / 2) + (ldbi.radius or 5)
+		local h = (Minimap:GetHeight() / 2) + (ldbi.radius or 5)
+		if quadTable[q] then
+			x, y = x*w, y*h
+		else
+			local diagRadiusW = sqrt(2*(w)^2)-10
+			local diagRadiusH = sqrt(2*(h)^2)-10
+			x = max(-w, min(x*diagRadiusW, w))
+			y = max(-h, min(y*diagRadiusH, h))
+		end
+		button:SetPoint("CENTER", Minimap, "CENTER", x, y)
+	end
+	function SetButtonToPosition(button, position)
+		if ldbi.SetButtonToPosition then
+			ldbi:SetButtonToPosition(button, position)
+		else
+			localSetButtonToPosition(button, position)
+		end
+	end
+end
+-- Exposed for the options addon so its slider/setters share one positioner.
+frame.SetBlizzButtonPosition = function(button, position)
+	SetButtonToPosition(button, position)
+end
 
 -- Init
 local function Init(self)
@@ -86,24 +196,24 @@ local function Init(self)
 			clock = true,
 			zoneText = true,
 			coords = true,
-			expansionSpecial = true,
+			missions = true,
 			raidDiffIcon = true,
 			zoomBtn = false,
+			lfg = true,
 			mail = true,
-			craftingOrder = true,
-			addonCompartment = false,
 			autoZoom = true,
 			hideAddons = true,
 			position = {"CENTER", "CENTER", 0, 0},
 			borderSize = 5,
-			size = 200,
+			size = 140,
 			scale = 1,
-			radius = 2,
+			radius = 5,
 			colorBorder = {0,0,0,1},
 			calendarBtn = "RightButton",
 			trackingBtn = "MiddleButton",
-			expansionSpecialBtn = "None",
-			mapBtn = "None",
+			missionsBtn = "None",
+			mapBtn = "RightButton",
+			lfgBtn = "None",
 			coordPrecision = "%d,%d",
 			coordTime = 1,
 			zoneTextConfig = {
@@ -147,12 +257,11 @@ local function Init(self)
 			blizzButtonLocation = {
 				zoomIn = 328,
 				zoomOut = 302,
-				expansionSpecial = 190,
-				difficulty = 150,
-				calendar = 35,
+				difficulty = MiniMapInstanceDifficulty and 140 or nil, -- If it exists...
+				calendar = 44,
 				mail = 20,
-				addonCompartment = 132,
-				craftingOrder = 170,
+				pvp = 210,
+				lfg = 215,
 			},
 		},
 	}
@@ -164,44 +273,81 @@ local function Init(self)
 		self.db.RegisterCallback(self, "OnProfileReset", rl)
 	end
 
-	-- Return minimap shape for other addons
-	if self.db.profile.shape ~= "ROUND" then
-		function GetMinimapShape()
-			return "SQUARE"
-		end
-	end
+	-- Capability flags, computed once now that any frozen/legacy LibDBIcon fork
+	-- (registered before us at minor=math.huge) is the live `ldbi`. The options
+	-- addon reads these to disable the controls a given client can't support.
+	--   radius     — SetButtonRadius exists (radius slider works)
+	--   hideAddons — modern hover API present, OR the classic `objects` table is
+	--                available for the legacy hover shim below
+	--   refresh    — GetButtonList + Refresh exist (options can re-lay LDB icons)
+	local modernHover = ldbi.GetButtonList ~= nil and ldbi.ShowOnEnter ~= nil
+	self.ldbiCan = {
+		radius = ldbi.SetButtonRadius ~= nil,
+		hideAddons = modernHover or type(ldbi.objects) == "table",
+		refresh = ldbi.Refresh ~= nil and ldbi.GetButtonList ~= nil,
+	}
 
 	if self.db.profile.hideAddons then
-		local tbl = ldbi:GetButtonList()
-		for i = 1, #tbl do
-			ldbi:ShowOnEnter(tbl[i], true)
+		if modernHover then
+			-- Modern LibDBIcon path.
+			local tbl = ldbi:GetButtonList()
+			for i = 1, #tbl do
+				ldbi:ShowOnEnter(tbl[i], true)
+			end
+			if ldbi.RegisterCallback then
+				ldbi.RegisterCallback(self, "LibDBIcon_IconCreated", function(_, _, buttonName)
+					ldbi:ShowOnEnter(buttonName, true)
+				end)
+			end
+		elseif type(ldbi.objects) == "table" then
+			-- Legacy/frozen fork path: no ShowOnEnter, so drive a minimal
+			-- hide-until-hover shim directly on the fork's button frames. All
+			-- pcall-wrapped — these are foreign fork internals and a cosmetic
+			-- feature must never crash Init the way GetButtonList did in the field.
+			local function shim(button)
+				if button and button.SetAlpha and button.HookScript then
+					pcall(function()
+						button:SetAlpha(0)
+						button:HookScript("OnEnter", function(b) b:SetAlpha(1) end)
+						button:HookScript("OnLeave", function(b) b:SetAlpha(0) end)
+					end)
+				end
+			end
+			for _, button in next, ldbi.objects do
+				shim(button)
+			end
+			if ldbi.RegisterCallback then
+				pcall(function()
+					ldbi.RegisterCallback(self, "LibDBIcon_IconCreated", function(_, button)
+						shim(button)
+					end)
+				end)
+			end
 		end
-		ldbi.RegisterCallback(self, "LibDBIcon_IconCreated", function(_, _, buttonName)
-			ldbi:ShowOnEnter(buttonName, true)
-		end)
+		-- else: neither modern methods nor an objects table — skip silently.
 	end
 end
 
 local function CreateClock(self) -- Create our own clock
 	local clockButton = CreateFrame("Button", nil, Minimap) -- Having a nil frame name prevents minimap button grabbing addons mistaking it for an addon button
 	clockButton:SetFrameStrata("LOW")
-	clockButton:SetFixedFrameStrata(true)
-	clockButton:SetFrameLevel(4000)
-	clockButton:SetFixedFrameLevel(true)
+	clockButton:SetFrameLevel(100)
 	local clockFont = clockButton:CreateFontString()
 
 	do
-		-- Kill Blizz Frame
-		clockButton.SetParent(TimeManagerClockButton, self)
-		clockFont.SetParent(TimeManagerClockTicker, self)
-		local function blockBtn(TimeManagerClockButton)
-			clockButton.SetParent(TimeManagerClockButton, frame)
+		if TimeManagerClockButton and TimeManagerClockTicker then
+			-- Kill Blizz Frame
+			clockButton.SetParent(TimeManagerClockButton, self)
+			clockFont.SetParent(TimeManagerClockTicker, self)
+			local function blockBtn(TimeManagerClockButton)
+				clockButton.SetParent(TimeManagerClockButton, frame)
+			end
+			local function blockText(TimeManagerClockTicker)
+				clockFont.SetParent(TimeManagerClockTicker, frame)
+			end
+			hooksecurefunc(TimeManagerClockButton, "SetParent", blockBtn)
+			hooksecurefunc(TimeManagerClockTicker, "SetParent", blockText)
 		end
-		local function blockText(TimeManagerClockTicker)
-			clockFont.SetParent(TimeManagerClockTicker, frame)
-		end
-		hooksecurefunc(TimeManagerClockButton, "SetParent", blockBtn)
-		hooksecurefunc(TimeManagerClockTicker, "SetParent", blockText)
 	end
 
 	clockButton:SetPoint("TOPLEFT", backdrop, "BOTTOMLEFT", self.db.profile.clockConfig.x, self.db.profile.clockConfig.y)
@@ -224,13 +370,13 @@ local function CreateClock(self) -- Create our own clock
 			local prevText = clockFont:GetText()
 			clockFont:SetFont(media:Fetch("font", self.db.profile.clockConfig.font), self.db.profile.clockConfig.fontSize, clockFlags)
 			clockFont:SetText("99:99")
-			local width = clockFont:GetUnboundedStringWidth()
+			local width = clockFont:GetStringWidth()
 			clockButton:SetWidth(width + 5)
 			if prevText and prevText ~= "" then
 				clockButton:SetText(prevText)
 			end
 			if num < 3 then
-				C_Timer.After(1, UpdateFont) -- Workaround custom fonts not loading
+				After(1, UpdateFont) -- Workaround custom fonts not loading
 			end
 		end
 		UpdateFont()
@@ -242,7 +388,7 @@ local function CreateClock(self) -- Create our own clock
 	end
 	do
 		local function updateClock()
-			C_Timer.After(60, updateClock)
+			After(60, updateClock)
 			local hour, minute
 			if GetCVarBool("timeMgrUseLocalTime") then
 				hour, minute = tonumber(date("%H")), tonumber(date("%M"))
@@ -281,7 +427,7 @@ local function CreateClock(self) -- Create our own clock
 				updateClock()
 				return
 			end
-			C_Timer.After(0.1, warmupClock)
+			After(0.1, warmupClock)
 			if GetCVarBool("timeMgrUseMilitaryTime") then
 				clockFont:SetFormattedText(TIMEMANAGER_TICKER_24HOUR, hour, minute)
 			else
@@ -335,16 +481,14 @@ local function CreateClock(self) -- Create our own clock
 			bmTooltip:AddLine(dateDisplay, whiteR, whiteG, whiteB)
 			bmTooltip:AddLine(" ")
 			bmTooltip:AddLine(RESET, whiteR, whiteG, whiteB) -- Reset
-			bmTooltip:AddDoubleLine( -- Daily quests
-				STAT_FORMAT:format(DAILY),
-				SecondsToTime(C_DateAndTime.GetSecondsUntilDailyReset()),
-				normalR, normalG, normalB,
-				whiteR, whiteG, whiteB)
-			bmTooltip:AddDoubleLine( -- Weekly quests
-				STAT_FORMAT:format(WEEKLY),
-				SecondsToTime(C_DateAndTime.GetSecondsUntilWeeklyReset()),
-				normalR, normalG, normalB,
-				whiteR, whiteG, whiteB)
+			local resetTime = GetQuestResetTime()
+			if resetTime and resetTime > 0 then
+				bmTooltip:AddDoubleLine( -- Daily quests
+					STAT_FORMAT:format(DAILY),
+					SecondsToTime(resetTime),
+					normalR, normalG, normalB,
+					whiteR, whiteG, whiteB)
+			end
 			bmTooltip:AddLine(" ")
 
 			bmTooltip:AddLine(GAMETIME_TOOLTIP_TOGGLE_CLOCK)
@@ -353,6 +497,7 @@ local function CreateClock(self) -- Create our own clock
 	end
 	clockButton:SetScript("OnLeave", function() bmTooltip:Hide() end)
 	clockButton:SetScript("OnClick", function()
+		if not TimeManagerFrame then return end
 		if TimeManagerFrame:IsShown() then
 			TimeManagerFrame:Hide()
 		else
@@ -366,31 +511,24 @@ end
 local function CreateZoneText(self, fullMinimapSize) -- Create our own zone text
 	local zoneText = CreateFrame("Button", nil, Minimap) -- Having a nil frame name prevents minimap button grabbing addons mistaking it for an addon button
 	zoneText:SetFrameStrata("LOW")
-	zoneText:SetFixedFrameStrata(true)
-	zoneText:SetFrameLevel(4000)
-	zoneText:SetFixedFrameLevel(true)
+	zoneText:SetFrameLevel(100)
 	local zoneTextFont = zoneText:CreateFontString()
 
 	do
 		-- Kill Blizz Frame
-		if MinimapZoneTextButton then -- XXX Dragonflight compat
-			zoneText.SetParent(MinimapZoneTextButton, self)
-			zoneTextFont.SetParent(MinimapZoneText, self)
-			MinimapCluster:UnregisterEvent("ZONE_CHANGED") -- Minimap.xml line 719-722 script "<OnLoad>" as of wow 9.0.1
-			MinimapCluster:UnregisterEvent("ZONE_CHANGED_INDOORS")
-			MinimapCluster:UnregisterEvent("ZONE_CHANGED_NEW_AREA")
-			local function blockBtn(MinimapZoneTextButton)
-				zoneText.SetParent(MinimapZoneTextButton, frame)
-			end
-			local function blockText(MinimapZoneText)
-				zoneTextFont.SetParent(MinimapZoneText, frame)
-			end
-			hooksecurefunc(MinimapZoneTextButton, "SetParent", blockBtn)
-			hooksecurefunc(MinimapZoneText, "SetParent", blockText)
-		else
-			zoneText.SetParent(MinimapCluster.ZoneTextButton, self)
-			zoneText.SetParent(MinimapCluster.BorderTop, self)
+		zoneText.SetParent(MinimapZoneTextButton, self)
+		zoneTextFont.SetParent(MinimapZoneText, self)
+		MinimapCluster:UnregisterEvent("ZONE_CHANGED") -- Minimap.xml line 719-722 script "<OnLoad>" as of wow 9.0.1
+		MinimapCluster:UnregisterEvent("ZONE_CHANGED_INDOORS")
+		MinimapCluster:UnregisterEvent("ZONE_CHANGED_NEW_AREA")
+		local function blockBtn(MinimapZoneTextButton)
+			zoneText.SetParent(MinimapZoneTextButton, frame)
 		end
+		local function blockText(MinimapZoneText)
+			zoneTextFont.SetParent(MinimapZoneText, frame)
+		end
+		hooksecurefunc(MinimapZoneTextButton, "SetParent", blockBtn)
+		hooksecurefunc(MinimapZoneText, "SetParent", blockText)
 	end
 
 	zoneText:SetPoint("BOTTOM", backdrop, "TOP", self.db.profile.zoneTextConfig.x, self.db.profile.zoneTextConfig.y)
@@ -414,7 +552,7 @@ local function CreateZoneText(self, fullMinimapSize) -- Create our own zone text
 				zoneTextFont:SetText(prevText)
 			end
 		end
-		C_Timer.After(1, UpdateFont) -- Workaround custom fonts not loading
+		After(1, UpdateFont) -- Workaround custom fonts not loading
 		UpdateFont()
 	end
 	zoneTextFont:SetJustifyH(self.db.profile.zoneTextConfig.align)
@@ -504,9 +642,7 @@ end
 local function CreateCoords(self)
 	local coordsFrame = CreateFrame("Frame", nil, Minimap) -- Having a nil frame name prevents minimap button grabbing addons mistaking it for an addon button
 	coordsFrame:SetFrameStrata("LOW")
-	coordsFrame:SetFixedFrameStrata(true)
-	coordsFrame:SetFrameLevel(4000)
-	coordsFrame:SetFixedFrameLevel(true)
+	coordsFrame:SetFrameLevel(100)
 
 	local coords = coordsFrame:CreateFontString()
 	if not self.db.profile.coords then
@@ -532,37 +668,40 @@ local function CreateCoords(self)
 			local prevText = coords:GetText()
 			coords:SetFont(media:Fetch("font", self.db.profile.coordsConfig.font), self.db.profile.coordsConfig.fontSize, coordsFlags)
 			coords:SetFormattedText(self.db.profile.coordPrecision, 100.77, 100.77)
-			local width = coords:GetUnboundedStringWidth()
+			local width = coords:GetStringWidth()
 			coords:SetWidth(width + 5)
 			if prevText and prevText ~= "" then
 				coords:SetText(prevText)
 			end
 		end
-		C_Timer.After(1, UpdateFont) -- Workaround custom fonts not loading
+		After(1, UpdateFont) -- Workaround custom fonts not loading
 		UpdateFont()
 	end
 	coords:SetTextColor(unpack(self.db.profile.coordsConfig.color))
 	coords:SetJustifyH(self.db.profile.coordsConfig.align)
 	do
-		local GetPlayerMapPosition = C_Map.GetPlayerMapPosition
-		local GetBestMapForUnit = C_Map.GetBestMapForUnit
-		local CTimerAfter = C_Timer.After
-		local function updateCoords()
-			local uiMapID = GetBestMapForUnit"player"
-			if uiMapID and coords.shown then
-				local tbl = GetPlayerMapPosition(uiMapID, "player")
-				if tbl then
-					local db = frame.db.profile
-					CTimerAfter(db.coordTime, updateCoords)
-					coords:SetFormattedText(db.coordPrecision, tbl.x*100, tbl.y*100)
-				else
-					CTimerAfter(5, updateCoords)
-					coords:SetText("0,0")
-				end
-			else
-				CTimerAfter(5, updateCoords)
-				coords:SetText("0,0")
+		local function GetPlayerCoords()
+			if not WorldMapFrame:IsShown() then
+				SetMapToCurrentZone() -- keep the map API pointed at our zone, but never fight an open world map
 			end
+			local x, y = GetPlayerMapPosition("player")
+			if x and y and (x > 0 or y > 0) then
+				return x, y
+			end
+		end
+		frame.GetPlayerCoords = GetPlayerCoords
+		local function updateCoords()
+			if coords.shown then
+				local x, y = GetPlayerCoords()
+				if x then
+					local db = frame.db.profile
+					After(db.coordTime, updateCoords)
+					coords:SetFormattedText(db.coordPrecision, x*100, y*100)
+					return
+				end
+			end
+			After(5, updateCoords)
+			coords:SetText("0,0")
 		end
 		updateCoords()
 	end
@@ -579,7 +718,7 @@ local function Login(self)
 
 	do
 		local _, class = UnitClass("player")
-		local color = CUSTOM_CLASS_COLORS and CUSTOM_CLASS_COLORS[class] or RAID_CLASS_COLORS[class]
+		local color = frame.GetClassColor(class)
 		if self.db.profile.classcolor then
 			local a = self.db.profile.colorBorder[4]
 			self.db.profile.colorBorder = {color.r, color.g, color.b, a}
@@ -607,15 +746,12 @@ local function Login(self)
 			self.db.profile.zoneTextConfig.colorContested = {color.r, color.g, color.b, a}
 		end
 	end
-	-- Backdrop, creating the border cleanly
 	backdrop:SetSize(fullMinimapSize, fullMinimapSize)
-	backdrop:SetColorTexture(unpack(self.db.profile.colorBorder))
-	local mask = backdropFrame:CreateMaskTexture()
-	mask:SetAllPoints(backdrop)
-	mask:SetParent(backdropFrame)
-	backdrop:AddMaskTexture(mask)
 	frame.backdrop = backdrop
-	frame.mask = mask
+	-- Underlay is exactly the map's size (not size+borderSize): it sits under
+	-- the map render area only, not the border ring.
+	underlay:SetSize(self.db.profile.size, self.db.profile.size)
+	frame.underlay = underlay
 
 	self.ClearAllPoints(Minimap)
 	self.SetPoint(Minimap, self.db.profile.position[1], UIParent, self.db.profile.position[2], self.db.profile.position[3], self.db.profile.position[4])
@@ -624,18 +760,6 @@ local function Login(self)
 
 	self.SetScript(Minimap, "OnDragStart", function(minimapFrame)
 		if frame.IsMovable(minimapFrame) then
-			if frame.db.profile.shape == "ROUND" then
-				local x, y = GetCursorPosition()
-				x = x / minimapFrame:GetEffectiveScale()
-				y = y / minimapFrame:GetEffectiveScale()
-
-				local cx, cy = minimapFrame:GetCenter()
-				x = x - cx
-				y = y - cy
-				if math.sqrt(x * x + y * y) > (minimapFrame:GetWidth() / 2) then
-					return
-				end
-			end
 			frame.StartMoving(minimapFrame)
 		end
 	end)
@@ -652,234 +776,135 @@ local function Login(self)
 	if self.db.profile.scale ~= 1 then -- Non-default
 		self.SetScale(Minimap, self.db.profile.scale)
 	end
-	self.SetSize(Minimap, self.db.profile.size, self.db.profile.size)
-	-- I'm not sure of a better way to update the render layer to the new size
-	if Minimap:GetZoom() ~= 5 then
-		if Minimap_ZoomInClick then -- XXX Dragonflight compat
+	if self.db.profile.size ~= 140 then -- Non-default
+		self.SetSize(Minimap, self.db.profile.size, self.db.profile.size)
+		-- I'm not sure of a better way to update the render layer to the new size
+		-- Ascension has 8 zoom levels (0-7) vs stock's 6 (0-5); use the client's real max
+		local maxZoom = Minimap:GetZoomLevels() - 1
+		if Minimap:GetZoom() ~= maxZoom then
 			Minimap_ZoomInClick()
 			Minimap_ZoomOutClick()
 		else
-			Minimap.ZoomIn:Click()
-			Minimap.ZoomOut:Click()
-		end
-	else
-		if Minimap_ZoomInClick then -- XXX Dragonflight compat
 			Minimap_ZoomOutClick()
 			Minimap_ZoomInClick()
-		else
-			Minimap.ZoomOut:Click()
-			Minimap.ZoomIn:Click()
 		end
 	end
+	if ldbi.SetButtonRadius then
+		ldbi:SetButtonRadius(self.db.profile.radius) -- Do this after changing size as an easy way to avoid having to call :Refresh
+	end
+	self.SetParent(MinimapNorthTag, self) -- North tag (static minimap)
+	-- When rotating minimap is enabled, it has it's own special north tag. I don't think we need to hide it
+	--self.SetParent(MinimapCompassTexture, self) -- North tag & compass (when rotating minimap is enabled)
+	self.SetParent(MinimapBorderTop, self) -- Zone text border
+	self.SetParent(MinimapBorder, self) -- Minimap border
 
-	ldbi:SetButtonRadius(self.db.profile.radius) -- Do this after changing size as an easy way to avoid having to call :Refresh
-	if MinimapNorthTag then -- XXX Dragonflight compat
-		self.SetParent(MinimapNorthTag, self) -- North tag (static minimap)
-		-- When rotating minimap is enabled, it has it's own special north tag. I don't think we need to hide it
-		--self.SetParent(MinimapCompassTexture, self) -- North tag & compass (when rotating minimap is enabled)
-		self.SetParent(MinimapBorderTop, self) -- Zone text border
-		self.SetParent(MinimapBorder, self) -- Minimap border
-	else
-		self.SetParent(MinimapBackdrop, self) -- N/E/S/W circular indicator
-	end
-
-	local shape = self.db.profile.shape
-	if shape == "SQUARE" then
-		Minimap:SetMaskTexture("Interface\\BUTTONS\\WHITE8X8")
-		mask:SetTexture("Interface\\BUTTONS\\WHITE8X8")
-		if HybridMinimap then
-			HybridMinimap.MapCanvas:SetUseMaskTexture(false)
-			HybridMinimap.CircleMask:SetTexture("Interface\\BUTTONS\\WHITE8X8")
-			HybridMinimap.MapCanvas:SetUseMaskTexture(true)
-		end
-	else
-		Minimap:SetMaskTexture("Interface\\AddOns\\BasicMinimap\\circle")
-		mask:SetTexture("Interface\\AddOns\\BasicMinimap\\circle")
-		if HybridMinimap then
-			HybridMinimap.MapCanvas:SetUseMaskTexture(false)
-			HybridMinimap.CircleMask:SetTexture("Interface\\AddOns\\BasicMinimap\\circle")
-			HybridMinimap.MapCanvas:SetUseMaskTexture(true)
-		end
-	end
+	self:ApplyShape(self.db.profile.shape)
 
 	-- Removes the circular "waffle-like" texture that shows when using a non-circular minimap in the blue quest objective area.
-	Minimap:SetArchBlobRingScalar(0)
-	Minimap:SetArchBlobRingAlpha(0)
-	Minimap:SetQuestBlobRingScalar(0)
-	Minimap:SetQuestBlobRingAlpha(0)
+	--Minimap:SetArchBlobRingScalar(0)
+	--Minimap:SetArchBlobRingAlpha(0)
+	--Minimap:SetQuestBlobRingScalar(0)
+	--Minimap:SetQuestBlobRingAlpha(0)
 
 	-- Zoom buttons
-	if MinimapZoomIn then -- XXX Dragonflight compat
-		if not self.db.profile.zoomBtn then
-			self.SetParent(MinimapZoomIn, self)
-			self.SetParent(MinimapZoomOut, self)
-		else
-			self.SetParent(MinimapZoomIn, Minimap)
-			self.SetParent(MinimapZoomOut, Minimap)
-		end
+	if not self.db.profile.zoomBtn then
+		self.SetParent(MinimapZoomIn, self)
+		self.SetParent(MinimapZoomOut, self)
 	else
-		if not self.db.profile.zoomBtn then
-			self.SetParent(Minimap.ZoomIn, self)
-			self.SetParent(Minimap.ZoomOut, self)
-		else
-			self.SetParent(Minimap.ZoomIn, Minimap)
-			self.SetParent(Minimap.ZoomOut, Minimap)
-		end
+		self.SetParent(MinimapZoomIn, Minimap)
+		self.SetParent(MinimapZoomOut, Minimap)
 	end
 
 	-- New mail button
 	if self.db.profile.mail then
-		self.SetParent(MinimapCluster.IndicatorFrame.MailFrame, Minimap)
+		self.SetParent(MiniMapMailFrame, Minimap)
 	else
-		self.SetParent(MinimapCluster.IndicatorFrame.MailFrame, self)
+		self.SetParent(MiniMapMailFrame, self)
 	end
-	-- New Crafting Order button
-	if self.db.profile.craftingOrder then
-		self.SetParent(MinimapCluster.IndicatorFrame.CraftingOrderFrame, Minimap)
-	else
-		self.SetParent(MinimapCluster.IndicatorFrame.CraftingOrderFrame, self)
-	end
-	-- Addon Compartment
-	if self.db.profile.addonCompartment then
-		self.SetParent(AddonCompartmentFrame, Minimap)
-	else
-		self.SetParent(AddonCompartmentFrame, self)
-	end
-
-	-- XXX hopefuly temporary workaround for line 376 of Minimap.lua
-	self.Layout = function() end
-	Minimap.Layout = self.Layout
-
-	self.SetParent(GameTimeFrame, Minimap)
 
 	-- World map button
-	if MiniMapWorldMapButton then -- XXX Dragonflight compat
-		self.SetParent(MiniMapWorldMapButton, self)
-	else
-		local overlayMail = MinimapCluster.IndicatorFrame.MailFrame:CreateTexture(nil, "OVERLAY")
-		overlayMail:SetSize(53,53)
-		overlayMail:SetTexture(136430) -- 136430 = Interface\\Minimap\\MiniMap-TrackingBorder
-		overlayMail:SetPoint("CENTER", MiniMapMailIcon, "CENTER", 10, -10)
-		local backgroundMail = MinimapCluster.IndicatorFrame.MailFrame:CreateTexture(nil, "BACKGROUND")
-		backgroundMail:SetSize(25,25)
-		backgroundMail:SetTexture(136467) -- 136467 = Interface\\Minimap\\UI-Minimap-Background
-		backgroundMail:SetPoint("CENTER", MiniMapMailIcon, "CENTER")
+	self.SetParent(MiniMapWorldMapButton, self)
 
-		local overlayCraftingOrder = MinimapCluster.IndicatorFrame.CraftingOrderFrame:CreateTexture(nil, "OVERLAY")
-		overlayCraftingOrder:SetSize(53,53)
-		overlayCraftingOrder:SetTexture(136430) -- 136430 = Interface\\Minimap\\MiniMap-TrackingBorder
-		overlayCraftingOrder:SetPoint("CENTER", MiniMapCraftingOrderIcon, "CENTER", 10, -10)
-		local backgroundCraftingOrder = MinimapCluster.IndicatorFrame.CraftingOrderFrame:CreateTexture(nil, "BACKGROUND")
-		backgroundCraftingOrder:SetSize(25,25)
-		backgroundCraftingOrder:SetTexture(136467) -- 136467 = Interface\\Minimap\\UI-Minimap-Background
-		backgroundCraftingOrder:SetPoint("CENTER", MiniMapCraftingOrderIcon, "CENTER")
+	-- Tracking button: hide the ring button, the configurable click opens the menu
+	self.SetParent(MiniMapTracking, self)
 
-		local overlayAddonCompartment = AddonCompartmentFrame:CreateTexture(nil, "OVERLAY")
-		overlayAddonCompartment:SetSize(53,53)
-		overlayAddonCompartment:SetTexture(136430) -- 136430 = Interface\\Minimap\\MiniMap-TrackingBorder
-		overlayAddonCompartment:SetPoint("CENTER", AddonCompartmentFrame, "CENTER", 10, -10)
-		local backgroundAddonCompartment = AddonCompartmentFrame:CreateTexture(nil, "BACKGROUND")
-		backgroundAddonCompartment:SetSize(25,25)
-		backgroundAddonCompartment:SetTexture(136467) -- 136467 = Interface\\Minimap\\UI-Minimap-Background
-		backgroundAddonCompartment:SetPoint("CENTER", AddonCompartmentFrame, "CENTER")
+	-- Calendar button
+	self.SetParent(GameTimeFrame, Minimap) -- Calendar isn't parented to Minimap by default
 
-		local overlayCalendar = GameTimeFrame:CreateTexture(nil, "OVERLAY")
-		overlayCalendar:SetSize(53,53)
-		overlayCalendar:SetTexture(136430) -- 136430 = Interface\\Minimap\\MiniMap-TrackingBorder
-		overlayCalendar:SetPoint("CENTER", GameTimeFrame, "CENTER", 10, -10)
-		local backgroundCalendar = GameTimeFrame:CreateTexture(nil, "BACKGROUND")
-		backgroundCalendar:SetSize(25,25)
-		backgroundCalendar:SetTexture(136467) -- 136467 = Interface\\Minimap\\UI-Minimap-Background
-		backgroundCalendar:SetPoint("CENTER", GameTimeFrame, "CENTER")
-
-		local overlayZoomIn = Minimap.ZoomIn:CreateTexture(nil, "OVERLAY")
-		overlayZoomIn:SetSize(53,53)
-		overlayZoomIn:SetTexture(136430) -- 136430 = Interface\\Minimap\\MiniMap-TrackingBorder
-		overlayZoomIn:SetPoint("CENTER", Minimap.ZoomIn, "CENTER", 10, -10)
-		local backgroundZoomIn = Minimap.ZoomIn:CreateTexture(nil, "BACKGROUND")
-		backgroundZoomIn:SetSize(25,25)
-		backgroundZoomIn:SetTexture(136467) -- 136467 = Interface\\Minimap\\UI-Minimap-Background
-		backgroundZoomIn:SetPoint("CENTER", Minimap.ZoomIn, "CENTER")
-
-		local overlayZoomOut = Minimap.ZoomOut:CreateTexture(nil, "OVERLAY")
-		overlayZoomOut:SetSize(53,53)
-		overlayZoomOut:SetTexture(136430) -- 136430 = Interface\\Minimap\\MiniMap-TrackingBorder
-		overlayZoomOut:SetPoint("CENTER", Minimap.ZoomOut, "CENTER", 10, -10)
-		local backgroundZoomOut = Minimap.ZoomOut:CreateTexture(nil, "BACKGROUND")
-		backgroundZoomOut:SetSize(25,25)
-		backgroundZoomOut:SetTexture(136467) -- 136467 = Interface\\Minimap\\UI-Minimap-Background
-		backgroundZoomOut:SetPoint("CENTER", Minimap.ZoomOut, "CENTER")
-	end
-
-	-- Tracking button
-	if MiniMapTracking then -- XXX Dragonflight compat
-		self.SetParent(MiniMapTracking, self)
-	else
-		self.SetParent(MinimapCluster.Tracking, self)
-		self.SetParent(TrackingButton, Minimap)
-		self.ClearAllPoints(TrackingButton)
-		self.SetPoint(TrackingButton, "CENTER")
-		self.SetFixedFrameStrata(TrackingButton, false)
-		self.SetFrameStrata(TrackingButton, "BACKGROUND")
-		self.SetFixedFrameStrata(TrackingButton, true)
-		TrackingButton:SetMenuAnchor(AnchorUtil.CreateAnchor("CENTER", Minimap, "CENTER"))
+	 -- The "X" close button next to zone text
+	if MinimapToggleButton then
+		self.SetParent(MinimapToggleButton, self)
 	end
 
 	-- Difficulty indicators
 	if not self.db.profile.raidDiffIcon then
 		if MiniMapInstanceDifficulty then
 			self.SetParent(MiniMapInstanceDifficulty, self)
+		end
+		if GuildInstanceDifficulty then
 			self.SetParent(GuildInstanceDifficulty, self)
+		end
+		if MiniMapChallengeMode then
 			self.SetParent(MiniMapChallengeMode, self)
-		else
-			self.SetParent(MinimapCluster.InstanceDifficulty, self)
 		end
 	else
 		if MiniMapInstanceDifficulty then
 			self.SetParent(MiniMapInstanceDifficulty, Minimap)
+		end
+		if GuildInstanceDifficulty then
 			self.SetParent(GuildInstanceDifficulty, Minimap)
+		end
+		if MiniMapChallengeMode then
 			self.SetParent(MiniMapChallengeMode, Minimap)
-		else
-			self.SetParent(MinimapCluster.InstanceDifficulty, Minimap)
 		end
 	end
 
-	-- Special Expansion/Season Button
-	self.SetParent(ExpansionLandingPageMinimapButton, Minimap)
-	-- Set parent again to compensate for garbage addons thinking it's a good idea to have wide ranging changes on by default
-	hooksecurefunc(ExpansionLandingPageMinimapButton, "SetParent", function()
-		frame.SetParent(ExpansionLandingPageMinimapButton, Minimap)
-		frame.ClearAllPoints(ExpansionLandingPageMinimapButton)
-		ldbi:SetButtonToPosition(ExpansionLandingPageMinimapButton, frame.db.profile.blizzButtonLocation.expansionSpecial)
-	end)
-	self.SetSize(ExpansionLandingPageMinimapButton, 36, 36) -- Shrink
-	-- Stop Blizz changing the icon size || Minimap.lua ExpansionLandingPageMinimapButtonMixin:UpdateIcon() >> SetLandingPageIconFromAtlases() >> self:SetSize()
-	hooksecurefunc(ExpansionLandingPageMinimapButton, "SetSize", function()
-		frame.SetSize(ExpansionLandingPageMinimapButton, 36, 36)
-	end)
-	do
-		local function UpdatePosition()
-			frame.ClearAllPoints(ExpansionLandingPageMinimapButton)
-			ldbi:SetButtonToPosition(ExpansionLandingPageMinimapButton, frame.db.profile.blizzButtonLocation.expansionSpecial)
-		end
-		-- Stop Blizz moving the icon || Minimap.lua ExpansionLandingPageMinimapButtonMixin:UpdateIcon() >> self:UpdateIconForGarrison() >> ApplyGarrisonTypeAnchor() >> anchor:SetPoint()
-		hooksecurefunc(ExpansionLandingPageMinimapButton, "UpdateIconForGarrison", UpdatePosition) -- ExpansionLandingPageMinimapButton, "SetPoint" || LDBI would call :SetPoint and cause an infinite loop
-		-- Stop Blizz moving the icon || Minimap.lua ExpansionLandingPageMinimapButtonMixin:SetLandingPageIconOffset() >> anchor:SetPoint()
-		hooksecurefunc(ExpansionLandingPageMinimapButton, "SetLandingPageIconOffset", UpdatePosition) -- ExpansionLandingPageMinimapButton, "SetPoint" || LDBI would call :SetPoint and cause an infinite loop
-	end
-	if not self.db.profile.expansionSpecial then
-		self.SetParent(ExpansionLandingPageMinimapButton, self)
+	-- Missions button
+	--self.SetParent(GarrisonLandingPageMinimapButton, Minimap)
+	--self.SetSize(GarrisonLandingPageMinimapButton, 36, 36) -- Shrink the missions button
+	-- Stop Blizz changing the icon size || GarrisonLandingPageMinimapButton_UpdateIcon() >> SetLandingPageIconFromAtlases() >> self:SetSize()
+	--hooksecurefunc(GarrisonLandingPageMinimapButton, "SetSize", function()
+	--	frame.SetSize(GarrisonLandingPageMinimapButton, 36, 36)
+	--end)
+	-- Stop Blizz moving the icon || GarrisonLandingPageMinimapButton_UpdateIcon() >> ApplyGarrisonTypeAnchor() >> anchor:SetPoint()
+	--hooksecurefunc("GarrisonLandingPageMinimapButton_UpdateIcon", function() -- GarrisonLandingPageMinimapButton, "SetPoint" || LDBI would call :SetPoint and cause an infinite loop
+	--	frame.ClearAllPoints(GarrisonLandingPageMinimapButton)
+	--	ldbi:SetButtonToPosition(GarrisonLandingPageMinimapButton, self.db.profile.blizzButtonLocation.missions)
+	--end)
+	--if not self.db.profile.missions then
+	--	self.SetParent(GarrisonLandingPageMinimapButton, self)
+	--end
+
+	-- PvP Queue button
+	self.SetParent(MiniMapBattlefieldFrame, Minimap) -- QueueStatusMinimapButton (Retail) > MiniMapBattlefieldFrame (Classic)
+
+	-- Voice chat button (3.3.5 only): clutter, hide it
+	if MiniMapVoiceChatFrame then
+		self.SetParent(MiniMapVoiceChatFrame, self)
 	end
 
-	-- PvE/PvP Queue button
-	if QueueStatusMinimapButton then -- XXX Dragonflight compat
-		self.SetParent(QueueStatusMinimapButton, Minimap)
+	-- Dungeon finder queue eye (exists at load on 3.3.5, unlike the classic-era equivalent)
+	self.SetParent(MiniMapLFGFrame, Minimap)
+	self.SetFrameStrata(MiniMapLFGFrame, "MEDIUM")
+	self.SetFrameLevel(MiniMapLFGFrame, 8)
+	if not self.db.profile.lfg then
+		self.SetParent(MiniMapLFGFrame, self)
 	end
 
 	-- Update all blizz button positions
 	for nickName, button in next, blizzButtonNicknames do
 		self.ClearAllPoints(button)
-		ldbi:SetButtonToPosition(button, self.db.profile.blizzButtonLocation[nickName])
+		SetButtonToPosition(button, self.db.profile.blizzButtonLocation[nickName])
+		if nickName == "difficulty" then
+			if GuildInstanceDifficulty then
+				self.ClearAllPoints(GuildInstanceDifficulty)
+				SetButtonToPosition(GuildInstanceDifficulty, self.db.profile.blizzButtonLocation[nickName])
+			end
+			if MiniMapChallengeMode then
+				self.ClearAllPoints(MiniMapChallengeMode)
+				SetButtonToPosition(MiniMapChallengeMode, self.db.profile.blizzButtonLocation[nickName])
+			end
+		end
 	end
 
 	-- This is our method of cancelling timers, we only let the very last scheduled timer actually run the code.
@@ -890,13 +915,8 @@ local function Login(self)
 		current = current + 1
 		if started == current then
 			Minimap:SetZoom(0)
-			if MinimapZoomIn then -- XXX Dragonflight compat
-				MinimapZoomIn:Enable()
-				MinimapZoomOut:Disable()
-			else
-				Minimap.ZoomIn:Enable()
-				Minimap.ZoomOut:Disable()
-			end
+			MinimapZoomIn:Enable()
+			MinimapZoomOut:Disable()
 			started, current = 0, 0
 		end
 	end
@@ -904,55 +924,45 @@ local function Login(self)
 	local zoomBtnFunc = function()
 		if frame.db.profile.autoZoom then
 			started = started + 1
-			C_Timer.After(10, zoomOut)
+			After(10, zoomOut)
 		end
 	end
 	zoomBtnFunc()
-	self.HookScript(Minimap.ZoomIn, "OnClick", zoomBtnFunc)
-	self.HookScript(Minimap.ZoomOut, "OnClick", zoomBtnFunc)
+	self.HookScript(MinimapZoomIn, "OnClick", zoomBtnFunc)
+	self.HookScript(MinimapZoomOut, "OnClick", zoomBtnFunc)
 
 	self.EnableMouseWheel(Minimap, true)
 	self.SetScript(Minimap, "OnMouseWheel", function(_, d)
 		if d > 0 then
-			Minimap.ZoomIn:Click()
+			MinimapZoomIn:Click()
 		elseif d < 0 then
-			Minimap.ZoomOut:Click()
+			MinimapZoomOut:Click()
 		end
 	end)
 
-	hijackClicksFrame:SetSize(self.db.profile.size, self.db.profile.size)
-	hijackClicksFrame:SetScript("OnMouseUp", function(f, btn)
-		if frame.db.profile.shape == "ROUND" then
-			local x, y = GetCursorPosition()
-			x = x / f:GetEffectiveScale()
-			y = y / f:GetEffectiveScale()
-
-			local cx, cy = f:GetCenter()
-			x = x - cx
-			y = y - cy
-			if math.sqrt(x * x + y * y) > (f:GetWidth() / 2) then
-				return
-			end
-		end
-
+	self.SetScript(Minimap, "OnMouseUp", function(minimapFrame, btn)
 		if btn == frame.db.profile.calendarBtn then
 			if not InCombatLockdown() then
 				GameTimeFrame:Click()
 			end
 		elseif btn == frame.db.profile.trackingBtn then
-			TrackingButton:OpenMenu()
-		elseif btn == frame.db.profile.expansionSpecialBtn then
-			ExpansionLandingPageMinimapButton:Click()
+			if MiniMapTrackingDropDown then
+				ToggleDropDownMenu(1, nil, MiniMapTrackingDropDown, "Minimap", 0, 0)
+			end
 		elseif btn == frame.db.profile.mapBtn then
 			if not InCombatLockdown() then
-				ToggleWorldMap()
+				MiniMapWorldMapButton:Click()
 			end
+		elseif btn == frame.db.profile.lfgBtn then
+			ToggleLFDParentFrame()
+		elseif btn == "LeftButton" then
+			Minimap_OnClick(minimapFrame)
 		end
 	end)
 end
 
 function frame:CALENDAR_ACTION_PENDING()
-	if C_Calendar.GetNumPendingInvites() < 1 then
+	if not CalendarGetNumPendingInvites or CalendarGetNumPendingInvites() < 1 then
 		self.Hide(GameTimeFrame)
 	else
 		self.Show(GameTimeFrame)
@@ -962,50 +972,34 @@ frame.CALENDAR_UPDATE_PENDING_INVITES = frame.CALENDAR_ACTION_PENDING
 frame:RegisterEvent("CALENDAR_UPDATE_PENDING_INVITES")
 frame:RegisterEvent("CALENDAR_ACTION_PENDING")
 
-function frame:PET_BATTLE_OPENING_START()
-	self.Hide(Minimap)
-end
-frame:RegisterEvent("PET_BATTLE_OPENING_START")
-
-function frame:PET_BATTLE_CLOSE()
-	self.Show(Minimap)
-end
-frame:RegisterEvent("PET_BATTLE_CLOSE")
-
-function frame:ADDON_LOADED(event, addon)
-	if addon == "Blizzard_HybridMinimap" then
-		self:UnregisterEvent(event)
-		local shape = self.db.profile.shape
-		if shape == "SQUARE" then
-			HybridMinimap.MapCanvas:SetUseMaskTexture(false)
-			HybridMinimap.CircleMask:SetTexture("Interface\\BUTTONS\\WHITE8X8")
-			HybridMinimap.MapCanvas:SetUseMaskTexture(true)
-		else
-			HybridMinimap.MapCanvas:SetUseMaskTexture(false)
-			HybridMinimap.CircleMask:SetTexture("Interface\\AddOns\\BasicMinimap\\circle")
-			HybridMinimap.MapCanvas:SetUseMaskTexture(true)
-		end
-	end
-end
-frame:RegisterEvent("ADDON_LOADED")
-
--- Hopefully temporary workaround for :GetUnboundedStringWidth returning 0 for foreign fonts at PLAYER_LOGIN on a cold boot, issue #19
-function frame:LOADING_SCREEN_DISABLED(event)
+-- Deferred creation: font-width APIs return 0 during a cold-boot login screen
+function frame:PLAYER_ENTERING_WORLD(event)
 	self:UnregisterEvent(event)
 	self[event] = nil
 	CreateClock(self)
 	CreateCoords(self)
 	local fullMinimapSize = self.db.profile.size + self.db.profile.borderSize
 	CreateZoneText(self, fullMinimapSize)
+	self:RaiseOverlays()
+	-- Ascension render quirk: their client leaves the minimap render cropped when the
+	-- mask is (re)applied/resized during the loading screen (see their ElvUI issue tracker);
+	-- re-assert the shape + a zoom jiggle after load to force a render-layer refresh.
+	-- Idempotent and harmless on stock clients (same mask + one in/out zoom click pair).
+	self:ApplyShape(self.db.profile.shape)
+	local maxZoom = Minimap:GetZoomLevels() - 1
+	if Minimap:GetZoom() ~= maxZoom then
+		Minimap_ZoomInClick()
+		Minimap_ZoomOutClick()
+	else
+		Minimap_ZoomOutClick()
+		Minimap_ZoomInClick()
+	end
 end
-frame:RegisterEvent("LOADING_SCREEN_DISABLED")
+frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 
 frame:SetScript("OnEvent", function(self, event, addon)
 	if event == "ADDON_LOADED" and addon == "BasicMinimap" then
-		if HybridMinimap then -- It somehow loaded before us
-			self:UnregisterEvent(event) -- The mask will be applied in Login() so unregister
-			self[event] = nil
-		end
+		self:UnregisterEvent(event)
 		Init(self)
 	elseif event == "PLAYER_LOGIN" then
 		self:UnregisterEvent(event)
@@ -1015,4 +1009,5 @@ frame:SetScript("OnEvent", function(self, event, addon)
 		end)
 	end
 end)
+frame:RegisterEvent("ADDON_LOADED")
 frame:RegisterEvent("PLAYER_LOGIN")
