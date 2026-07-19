@@ -2,7 +2,7 @@
 ## Title: BasicMinimap_Options
 ## Notes: BasicMinimap Configuration Options. (3.3.5a port)
 ## Author: Funkeh, 3.3.5a port
-## Version: @project-version@
+## Version: v1.0.0
 ## LoadOnDemand: 1
 ## Dependencies: BasicMinimap
 

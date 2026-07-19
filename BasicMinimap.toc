@@ -2,7 +2,7 @@
 ## Title: BasicMinimap
 ## Notes: Configurable minimap with basic options. (3.3.5a port)
 ## Author: Funkeh, 3.3.5a port
-## Version: @project-version@
+## Version: v1.0.0
 ## SavedVariables: BasicMinimapSV
 ## X-Website: https://github.com/funkydude/BasicMinimap
 ## X-License: All Rights Reserved: You are free to fork and modify on GitHub, please ask us about anything else.
